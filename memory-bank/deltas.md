@@ -1,5 +1,17 @@
 # Recent Deltas (Last 3-5 Changes)
 
+## 2026-11-30: Antigravity Weekly Window Surfaced in `--oneline both`
+
+- **Symptom**: the tmux line's Antigravity number tracked only a rolling ~5h window, so its reset always read ~`4h` and the weekly limit the Antigravity UI shows was invisible; users reported the bar "didn't match reality".
+- **Root cause**: cclimits read per-model quota from `retrieveUserQuota`, whose `BucketInfo` carries just one `remainingFraction`+`resetTime` per model — the rolling 5h window. The weekly limit is exposed **only** by a different endpoint, `retrieveUserQuotaSummary` (confirmed from the `agy` CLI's own log: it calls `retrieveUserQuotaSummary` 606×, never `retrieveUserQuota` for the bar), which reports one `5h` and one `weekly` bucket per model *group* ("Gemini Models", "Claude and GPT models").
+- **Fix**: `get_antigravity_usage()` now also POSTs `retrieveUserQuotaSummary` and stores `groups` (both groups, both windows). `_render_antigravity` `both` now shows **one slot per model group**, each as `5h%/weekly%` with that group's own reset pair (e.g. `󰊭:22%/8%(4h/4d)|0%/0%`), so neither window nor group is hidden. Color reflects the highest window across all groups; single-window `5h`/`7d` output picks the respective window from the busiest group. Detailed gained a `Quota Windows (by model group)` block above the per-model table.
+- **Groups joined by a bare `|`**: usage already uses `/` and reset countdowns use `/`. `|` sits outside `_compact_oneline()`'s reset character class `[0-9dhm/-]`, so it delimits the slots without being swallowed (a tight `/` would over-match and even invent a `1m` countdown from a trailing digit) and without leaving spaces.
+- **Compact now folds every `↻`**: `_compact_oneline()` collapsed only the first `↻…` via `re.search`; Antigravity's two groups can each emit a reset pair, so a second raw `↻` would leak into the status line. Switched to `re.sub` over all matches — single-`↻` providers are unaffected.
+- **Resilience**: the summary call is best-effort after `fetchAvailableModels` succeeds. `http_post` already swallows exceptions to `(0, err)`, so a non-200 simply omits `groups` and the renderer falls back to the previous per-model two-family view — a summary outage can never blank the bar or fail the lookup.
+- **Compaction unchanged**: the tmux `--compact` ceiling still rounds a reset up to one unit, so a `3d20h` weekly reset shows as `(4d)`; the exact value stays in the detailed view. This matches the existing Claude/Codex weekly behaviour and was left global on purpose.
+- **Verification**: full suite **393 passed** (Python 3.14 venv). New/updated tests: `_normalize_antigravity_groups` 5h/weekly extraction, `_render_antigravity` both showing both groups + `_compact_oneline` folding both resets + no raw `↻`, no-`windows` model fallback, and a summary-endpoint-unavailable case asserting `groups`/`windows` absent. Live compact output: `󰊭:22%/8%(4h/4d)|0%/0%`; detailed `Weekly: 8% used resets 3d 20h / 5-hour: 22% used resets 3h 38m`.
+- **Files**: `lib/cclimits.py`, `tests/test_usage.py`, `README.md`, `memory-bank/deltas.md`, `memory-bank/progress.md`
+
 ## 2026-10-28: Google Family Quotas and Full Model Listing
 
 - Final display preference: `--oneline both` uses fixed **Claude / Argon** slots, omitting general Gemini usage from the status line. Detailed/JSON model lists remain complete.

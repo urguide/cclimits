@@ -379,19 +379,30 @@ class TestGetAntigravityUsage:
             assert headers["User-Agent"].startswith("antigravity/cli/")
             if url.endswith(":loadCodeAssist"):
                 return 200, {"cloudaicompanionProject": "test-project"}
-            assert url.endswith(":fetchAvailableModels")
-            assert body["project"] == "test-project"
-            return 200, {"models": {"gemini-4-argon-high": {
-                "quotaInfo": {"remainingFraction": 0.38, "resetTime": "2030-01-04T00:00:00Z"}
-            }}}
+            if url.endswith(":fetchAvailableModels"):
+                assert body["project"] == "test-project"
+                return 200, {"models": {"gemini-4-argon-high": {
+                    "quotaInfo": {"remainingFraction": 0.38, "resetTime": "2030-01-04T00:00:00Z"}
+                }}}
+            assert url.endswith(":retrieveUserQuotaSummary")
+            return 200, {"groups": [{
+                "displayName": "Gemini Models",
+                "buckets": [
+                    {"window": "weekly", "remainingFraction": 0.5},
+                    {"window": "5h", "remainingFraction": 0.38, "resetTime": "2030-01-04T00:00:00Z"},
+                ],
+            }]}
 
         monkeypatch.setattr("cclimits.http_post", post)
         result = get_antigravity_usage()
         assert result["models"][0]["remaining_pct"] == 38
+        assert result["windows"]["group"] == "Gemini Models"
+        assert result["windows"]["weekly"]["used_pct"] == 50
         print_section("Google Antigravity", result)
         output = capsys.readouterr().out
         assert "gemini-4-argon-high" in output
         assert "38%" in output
+        assert "Weekly: 50% used" in output
 
     def test_normalize_models_sorts_by_remaining_quota(self):
         """Test Antigravity model normalization and tightest-first sorting."""
@@ -422,6 +433,16 @@ class TestGetAntigravityUsage:
                     "claude-sonnet-4-6": {"quotaInfo": {"remainingFraction": 0.71, "resetTime": "2026-05-30T18:00:00Z"}},
                 }
             }),
+            (200, {"groups": [
+                {"displayName": "Gemini Models", "buckets": [
+                    {"window": "5h", "remainingFraction": 0.6, "resetTime": "2026-05-30T18:00:00Z"},
+                    {"window": "weekly", "remainingFraction": 0.9},
+                ]},
+                {"displayName": "Claude and GPT models", "buckets": [
+                    {"window": "5h", "remainingFraction": 1.0},
+                    {"window": "weekly", "remainingFraction": 1.0},
+                ]},
+            ]}),
         ]
 
         result = get_antigravity_usage()
@@ -436,6 +457,27 @@ class TestGetAntigravityUsage:
             "next_reset_in": "Now",  # mock resetTime is in the past
         }
         assert result["models"][0]["name"] == "claude-sonnet-4-6"
+        # Weekly window only exists in retrieveUserQuotaSummary; the binding
+        # group (highest usage) is selected for the rolling/weekly display.
+        assert result["windows"]["group"] == "Gemini Models"
+        assert result["windows"]["five_hour"]["used_pct"] == 40
+        assert result["windows"]["weekly"]["used_pct"] == 10
+
+    @patch('cclimits.get_antigravity_credentials')
+    @patch('cclimits.http_post')
+    def test_summary_endpoint_absent_falls_back_to_per_model(self, mock_post, mock_creds):
+        """A failed retrieveUserQuotaSummary must not fail the whole lookup."""
+        mock_creds.return_value = {"access_token": "test-token"}
+        mock_post.side_effect = [
+            (200, {"cloudaicompanionProject": "p", "currentTier": {"id": "free"}}),
+            (200, {"models": {"gemini-3-pro": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": "2030-01-04T00:00:00Z"}}}}),
+            (0, "Connection error"),  # summary endpoint unavailable
+        ]
+        result = get_antigravity_usage()
+        assert result["status"] == "ok"
+        assert "windows" not in result
+        assert result["summary"]["min_remaining_pct"] == 50
+
 
     def test_earliest_reset_picks_soonest_and_skips_bad(self):
         """_earliest_antigravity_reset returns the soonest ISO time, ignoring empty/garbage."""
@@ -447,6 +489,59 @@ class TestGetAntigravityUsage:
         ])
         assert earliest == "2026-05-30T17:00:00Z"
         assert _earliest_antigravity_reset([{"reset_time": ""}]) is None
+
+    def test_normalize_groups_extracts_five_hour_and_weekly(self):
+        from cclimits import _normalize_antigravity_groups
+        groups = _normalize_antigravity_groups({"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"window": "weekly", "remainingFraction": 0.92, "resetTime": "2030-01-06T00:00:00Z"},
+                {"window": "5h", "remainingFraction": 0.78, "resetTime": "2030-01-04T00:00:00Z"},
+            ]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"window": "weekly", "remainingFraction": 1.0},
+                {"window": "5h", "remainingFraction": 1.0},
+            ]},
+        ]})
+        assert [g["name"] for g in groups] == ["Gemini Models", "Claude and GPT models"]
+        assert groups[0]["five_hour"]["used_pct"] == 22
+        assert groups[0]["weekly"]["used_pct"] == 8
+        assert groups[0]["max_used_pct"] == 22
+        assert groups[1]["max_used_pct"] == 0
+
+    def test_render_antigravity_both_shows_both_groups_five_hour_weekly(self):
+        from cclimits import _render_antigravity, _compact_oneline
+        data = {
+            "status": "ok", "summary": {"model_count": 0, "min_remaining_pct": 0, "avg_remaining_pct": 0},
+            "groups": [
+                {"name": "Gemini Models",
+                 "five_hour": {"used_pct": 22, "reset_time": "2030-01-04T00:00:00Z"},
+                 "weekly": {"used_pct": 8, "reset_time": "2030-01-06T00:00:00Z"}, "max_used_pct": 22},
+                {"name": "Claude and GPT models",
+                 "five_hour": {"used_pct": 0, "reset_time": ""},
+                 "weekly": {"used_pct": 0, "reset_time": ""}, "max_used_pct": 0},
+            ],
+            "windows": {"group": "Gemini Models",
+                        "five_hour": {"used_pct": 22, "reset_time": "2030-01-04T00:00:00Z"},
+                        "weekly": {"used_pct": 8, "reset_time": "2030-01-06T00:00:00Z"}},
+            "models": [],
+        }
+        out = _render_antigravity(data, "both", False, show_resets=True)
+        # Both group slots present, each "5h/weekly" usage with its own resets,
+        # groups delimited by a bare "|" (no spaces).
+        assert "22%/8%" in out
+        assert "0%/0%" in out
+        assert "|" in out and " / " not in out
+        assert out.count("↻") == 1  # only the Gemini group has resets; Claude's absent pair is dropped
+        assert "↻" not in _compact_oneline(out)  # both countdowns collapse, no raw glyph
+        assert _compact_oneline(out).split(":", 1)[1] == "22%/8%(1131d/1133d)|0%/0%"
+
+    def test_render_antigravity_no_windows_falls_back_to_models(self):
+        from cclimits import _render_antigravity
+        data = {
+            "status": "ok", "summary": {"model_count": 1, "min_remaining_pct": 50, "avg_remaining_pct": 50},
+            "models": [{"name": "gemini-3-pro", "remaining_pct": 50, "reset_time": ""}],
+        }
+        assert _render_antigravity(data, "5h", False) == "Antigravity: 50% (1 models) ✅"
 
     @patch('cclimits.get_antigravity_credentials')
     def test_no_credentials(self, mock_creds):

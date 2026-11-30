@@ -187,18 +187,31 @@ printf 'claude=\uec82 openai=\uec81 twitter=\ueb72\n'
 Grok's credit period is supplied by xAI and may be weekly or monthly. Example:
 `Grok: 55% (7d) ✅ ↻6d4h`.
 
-Antigravity's `--oneline both` shows **Claude / Argon** model-family
-usage, with reset countdowns in the same order. For example,
+Antigravity meters quota per model *group* ("Gemini Models", "Claude and GPT
+models"), each with a rolling 5-hour and a weekly limit, and the weekly limit
+is the binding constraint on the free tier. `--oneline both` therefore shows
+**one slot per group**, each as `5h%/weekly%` followed by that group's own
+reset pair, groups delimited by a bare `|`. For example,
 `--antigravity --oneline both --compact --resets --icons` produces
-`󰊭:27%/62%(4h/3d)`. General Gemini quotas are omitted from this view.
-Each family uses its tightest model quota and that model's
-reset (earliest reset among equally tight models). Other models are excluded;
-a missing family is shown as `-`. Single-window output keeps the all-model summary.
-The detailed Antigravity table lists every model with its full name, remaining
-quota and reset timestamp; it does not truncate the list or model names.
-Both outputs and JSON read the same model quotas directly from Google's API.
-The request uses the current Antigravity CLI client identity so the API includes
-Argon; no `agy` subprocess is needed to fetch usage.
+`󰊭:27%/62%(4h/3d)|5%/9%(4h/2d)` (Gemini group, then Claude/GPT group; an
+idle group with no reset prints just its usage). Color reflects the highest
+window across every group. Single-window output collapses to the busiest
+group's chosen value: `5h` picks the 5-hour window, `7d` the weekly one.
+
+The weekly limit is only exposed by Google's `retrieveUserQuotaSummary`
+endpoint, so cclimits reads it there; the per-model `retrieveUserQuota`
+endpoint carries just the rolling 5-hour window. If the summary endpoint is
+unavailable, `both` falls back to a per-model two-family view (the tightest
+Claude-family model and the tightest Argon-family model) and single-window
+output keeps the all-model summary, so a summary outage never blanks the bar.
+
+The detailed Antigravity view lists a `Quota Windows (by model group)` block
+(weekly and 5-hour per group, with resets) above a table of every model with
+its full name, remaining quota and reset timestamp; neither is truncated. JSON
+includes both the per-model list and a `groups`/`windows` view. The detailed
+table and `retrieveUserQuota` read model quotas directly from Google's API;
+the request uses the current Antigravity CLI client identity so the API
+includes Argon, and no `agy` subprocess is needed to fetch usage.
 
 ### Detailed Output (default)
 

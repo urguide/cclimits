@@ -1839,6 +1839,54 @@ def _normalize_antigravity_models(data: dict) -> list[dict]:
     return sorted(models, key=lambda item: (item["remaining_pct"], item["name"]))
 
 
+def _used_pct_from_fraction(fraction) -> int:
+    """Convert a quota remainingFraction (0..1) to a clamped used percentage."""
+    try:
+        used = round((1.0 - float(fraction)) * 100)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100, used))
+
+
+def _normalize_antigravity_groups(data: dict) -> list[dict]:
+    """Parse ``retrieveUserQuotaSummary`` into per-group 5h / weekly windows.
+
+    The Cloud Code Assist quota comes in two shapes.  ``retrieveUserQuota``
+    (per-model) reports only the short rolling window; the weekly limit that
+    the Antigravity UI shows lives only in ``retrieveUserQuotaSummary``, which
+    groups models ("Gemini Models", "Claude and GPT models") and gives each
+    group a ``5h`` and a ``weekly`` bucket.  Both windows carry a
+    ``remainingFraction``; the 5h one also carries a ``resetTime``, the weekly
+    one usually does not.
+    """
+    groups = []
+    for g in data.get("groups", []):
+        if not isinstance(g, dict):
+            continue
+        name = g.get("displayName") or ""
+        windows = {}
+        for b in g.get("buckets", []):
+            if not isinstance(b, dict):
+                continue
+            window = (b.get("window") or "").strip().lower()
+            if window not in ("5h", "weekly"):
+                continue
+            windows[window] = {
+                "used_pct": _used_pct_from_fraction(b.get("remainingFraction")),
+                "reset_time": b.get("resetTime") or "",
+            }
+        if not windows:
+            continue
+        used_values = [w["used_pct"] for w in windows.values()]
+        groups.append({
+            "name": name,
+            "five_hour": windows.get("5h", {}),
+            "weekly": windows.get("weekly", {}),
+            "max_used_pct": max(used_values),
+        })
+    return groups
+
+
 def _earliest_antigravity_reset(models: list[dict]) -> str | None:
     """Earliest parseable reset_time ISO string across models (next bucket to refill)."""
     parsed = []
@@ -1930,6 +1978,32 @@ def get_antigravity_usage() -> dict:
             "summary": summary,
             "dashboard_url": "https://antigravity.google",
         }
+        # Per-model retrieveUserQuota carries only the rolling 5h bucket.  The
+        # weekly limit that the Antigravity UI shows lives only in
+        # retrieveUserQuotaSummary, which reports one 5h and one weekly bucket
+        # per model *group*.  Best-effort: if it is unavailable the per-model
+        # view above still stands, so a failure here must not fail the lookup.
+        summary_headers = _antigravity_headers(access_token, ANTIGRAVITY_USER_AGENT)
+        gs, gdata = http_post(f"{base_url}/v1internal:retrieveUserQuotaSummary", summary_headers, {"project": project_id})
+        if gs == 401 and creds.get("refresh_token") and not refreshed_once:
+            refreshed = refresh_antigravity_token(creds["refresh_token"])
+            if refreshed and refreshed.get("access_token"):
+                access_token = refreshed["access_token"]
+                refreshed_once = True
+                summary_headers = _antigravity_headers(access_token, ANTIGRAVITY_USER_AGENT)
+                gs, gdata = http_post(f"{base_url}/v1internal:retrieveUserQuotaSummary", summary_headers, {"project": project_id})
+        if gs == 200 and isinstance(gdata, dict):
+            groups = _normalize_antigravity_groups(gdata)
+            if groups:
+                result["groups"] = groups
+                # Track the group that is closest to exhausted: that window,
+                # not a healthy sibling, is what actually gates the user.
+                binding = max(groups, key=lambda g: g["max_used_pct"])
+                result["windows"] = {
+                    "group": binding["name"],
+                    "five_hour": binding["five_hour"],
+                    "weekly": binding["weekly"],
+                }
         if creds.get("source"):
             result["source"] = creds["source"]
         if refreshed_once:
@@ -2364,6 +2438,23 @@ def print_section(name: str, data: dict):
             print(f"  📦 Project: {data['project_id']}")
         if "subscription_tier" in data:
             print(f"  📊 Tier: {data['subscription_tier']}")
+        # Weekly + 5h windows come from retrieveUserQuotaSummary and are the
+        # only place the weekly limit is visible; show them before the per-model
+        # rolling-window table that follows.
+        if data.get("groups"):
+            print(f"\n  Quota Windows (by model group):")
+            for g in data["groups"]:
+                five = g.get("five_hour") or {}
+                week = g.get("weekly") or {}
+                print(f"    {g.get('name', '?')}")
+                if week:
+                    r = format_reset_time(week.get("reset_time"))
+                    r = f"  resets {r}" if r not in ("N/A", "Now") else ""
+                    print(f"      Weekly: {week.get('used_pct', 0)}% used{r}")
+                if five:
+                    r = format_reset_time(five.get("reset_time"))
+                    r = f"  resets {r}" if r not in ("N/A", "Now") else ""
+                    print(f"      5-hour: {five.get('used_pct', 0)}% used{r}")
         summary = data["summary"]
         print(f"\n  Model Quotas:")
         print(f"    Models:    {summary.get('model_count', 0)}")
@@ -2653,11 +2744,15 @@ def _compact_oneline(rendered: str) -> str:
 
     # `-` is last in the character class so it is a literal, not a range.  It
     # must be accepted or a placeholder-bearing suffix is left uncompacted and
-    # the raw `↻` leaks into the status line.
-    reset_match = re.search(r" ↻([0-9dhm/-]+)", rendered)
-    if reset_match:
-        compacted = "/".join(compact_reset(v) for v in reset_match.group(1).split("/"))
-        rendered = rendered[:reset_match.start()] + f" ({compacted})" + rendered[reset_match.end():]
+    # the raw `↻` leaks into the status line.  Collapse *every* `↻…` group, not
+    # just the first: Antigravity's two model groups each carry their own reset
+    # pair, and leaving a second `↻` raw would spill the glyph into the line.
+    if re.search(r" ↻[0-9dhm/-]+", rendered):
+        rendered = re.sub(
+            r" ↻([0-9dhm/-]+)",
+            lambda m: " (" + "/".join(compact_reset(v) for v in m.group(1).split("/")) + ")",
+            rendered,
+        )
         # The reset countdown supersedes the provider's static window label.
         rendered = re.sub(r" \((?:5h|7d|monthly)\)(?= \([0-9dhm/-]+\)$)", "", rendered)
     # Tight tmux form: Label:99%(4h), while preserving semantic spaces inside
@@ -2764,6 +2859,49 @@ def _render_gemini(data, window, use_color, show_resets=False):
 def _render_antigravity(data, window, use_color, show_resets=False):
     if not (data.get("status") == "ok" and "summary" in data):
         return None
+
+    groups = data.get("groups")
+    win = data.get("windows")
+
+    if window == "both" and groups:
+        # Two slots, one per model group (Gemini Models, Claude and GPT
+        # models).  Each slot is that group's "5h/weekly" usage followed by
+        # its own reset countdown pair, so neither window nor group is hidden
+        # behind a single "binding" choice.  Groups are joined by a bare "|"
+        # (no spaces): "|" is outside _compact_oneline()'s reset character
+        # class, so it delimits the slots without being swallowed by the
+        # " / " the usage split and reset pair already rely on.
+        units, percentages = [], []
+        for g in groups:
+            five = g.get("five_hour") or {}
+            week = g.get("weekly") or {}
+            u5 = int(five.get("used_pct", 0))
+            uw = int(week.get("used_pct", 0))
+            percentages += [u5, uw]
+            unit = f"{u5}%/{uw}%"
+            if show_resets:
+                suf = _reset_suffix(
+                    format_reset_time(five.get("reset_time")),
+                    format_reset_time(week.get("reset_time")),
+                )
+                if suf:
+                    unit = f"{unit} {suf}"
+            units.append(unit)
+        if not units:
+            return None
+        return _fmt_single("Antigravity", "|".join(units), max(percentages), "", use_color)
+
+    if win:
+        # Single-window output keeps the binding group's selected window.
+        five = win.get("five_hour") or {}
+        week = win.get("weekly") or {}
+        used5 = int(five.get("used_pct", 0))
+        usedw = int(week.get("used_pct", 0))
+        used, label = (used5, "5h") if window == "5h" else (usedw, "7d")
+        return _fmt_single("Antigravity", f"{used}%", used, f"({label})", use_color)
+
+    # Fallback: summary endpoint unavailable, so only the per-model rolling
+    # window is known.  Keep the old model-family two-slot view in that case.
     if window == "both" and "models" in data:
         # Fixed slots: Claude / Argon. Pair each reading with the
         # tightest model's reset, rather than an unrelated model's earlier reset.
