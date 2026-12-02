@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch, MagicMock, call
 import pytest
+import cclimits
 from cclimits import (
     get_grok_usage,
     NO_CREDS_ERROR,
@@ -175,6 +176,80 @@ class TestGetClaudeUsage:
         assert get_claude_usage()["status"] == "ok"
         assert backoff_remaining("claude") == 0
 
+
+    def _write_expired_claude_credentials(self):
+        """A credential file with a past `expiresAt`, as left by a failed refresh."""
+        import json
+        path = cclimits.CLAUDE_CRED_PATHS[0]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "expired-token",
+            "refreshToken": "rt",
+            "expiresAt": int((time.time() - 9 * 3600) * 1000),
+        }}))
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_429_on_a_dead_token_is_reported_as_expired(self, mock_get, mock_creds):
+        """Anthropic answers a logged-out token with 429, not 401.
+
+        Without this the status line reads "outage" and keeps the last good
+        percentages, so nine hours logged out looked like a healthy 98%.
+        """
+        mock_creds.return_value = "expired-token"
+        self._write_expired_claude_credentials()
+        mock_get.return_value = HttpResponse(429, {"error": {"type": "rate_limit_error"}}, {"retry-after": "3048"})
+
+        result = get_claude_usage()
+
+        assert result["error"] == "Token expired"
+        assert result["token_status"] == "expired"
+        assert result["http_status"] == 429
+        assert "re-authenticate" in result["hint"]
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_dead_token_still_honours_the_rate_limit_window(self, mock_get, mock_creds):
+        """The label changes; the endpoint's silence request still stands."""
+        mock_creds.return_value = "expired-token"
+        self._write_expired_claude_credentials()
+        mock_get.return_value = HttpResponse(429, "nope", {"retry-after": "3048"})
+
+        get_claude_usage()
+
+        assert backoff_remaining("claude") > 0
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_any_failure_with_a_dead_token_is_labelled_expired(self, mock_get, mock_creds):
+        mock_creds.return_value = "expired-token"
+        self._write_expired_claude_credentials()
+        mock_get.return_value = HttpResponse(500, "Internal Server Error", {})
+
+        assert get_claude_usage()["token_status"] == "expired"
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_401_also_carries_the_status_the_renderers_key_on(self, mock_get, mock_creds):
+        mock_creds.return_value = "expired-token"
+        mock_get.return_value = HttpResponse(401, "Unauthorized", {})
+
+        result = get_claude_usage()
+
+        assert result["token_status"] == "expired"
+        assert "http_status" not in result
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_an_unknown_credential_expiry_stays_an_outage(self, mock_get, mock_creds):
+        """Keychain and env tokens have no expiry field: unknown is not expired."""
+        mock_creds.return_value = "test-token"
+        mock_get.return_value = HttpResponse(500, "Internal Server Error", {})
+
+        result = get_claude_usage()
+
+        assert result["error"] == "HTTP 500"
+        assert "token_status" not in result
 
 class TestGetCodexUsage:
     """Tests for get_codex_usage() function."""

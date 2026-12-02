@@ -628,6 +628,25 @@ class TestCachedBypassFix:
         mock_or_usage.assert_called_once()
 
 
+
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude', '--json'])
+    def test_a_dead_credential_shows_expired_not_rate_limited(self, mock_claude, capsys):
+        """The window is incidental; logging back in is the actionable part."""
+        import cclimits
+        cclimits.write_cache({"claude": {
+            "error": "Token expired", "token_status": "expired",
+            "hint": "Run 'claude' to re-authenticate",
+        }})
+        cclimits.note_backoff("claude", 1800)
+
+        main()
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["claude"]["token_status"] == "expired"
+        mock_claude.assert_not_called()
+
+
 class TestParallelFetch:
     """Tests for concurrent provider fetching via ThreadPoolExecutor."""
 

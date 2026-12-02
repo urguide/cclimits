@@ -593,3 +593,46 @@ class TestRateLimitBackoff:
 
         assert result["retry_in"] == 900
         assert cclimits._is_transient_error(result) is True
+
+
+class TestBlockedProviderResult:
+    """What a provider in its backoff window is allowed to say."""
+
+    def test_nothing_cached_is_just_rate_limited(self):
+        result = cclimits.blocked_result("claude", 600)
+
+        assert result["error"] == "Rate limited"
+        assert result["retry_in"] == 600
+
+    def test_a_dead_credential_outranks_the_window_covering_it(self):
+        cclimits.write_cache({"claude": {
+            "error": "Token expired", "token_status": "expired", "hint": "Run 'claude'",
+        }})
+
+        result = cclimits.blocked_result("claude", 600)
+
+        assert result["error"] == "Token expired"
+        assert result["token_status"] == "expired"
+
+    @pytest.mark.parametrize("error", [
+        "Token expired", cclimits.NO_CREDS_ERROR, "Invalid API key", "Authentication failed",
+    ])
+    def test_stable_configuration_errors_qualify(self, error):
+        assert cclimits._stable_credential_error({"error": error}) is True
+
+    @pytest.mark.parametrize("data", [
+        {"error": "HTTP 429"}, {"error": "HTTP 503"}, {"error": "API error (400)"},
+        {"status": "ok"}, "not a dict", None,
+    ])
+    def test_outages_and_successes_do_not(self, data):
+        assert cclimits._stable_credential_error(data) is False
+
+    def test_a_day_old_credential_error_is_history_not_state(self):
+        cclimits._write_backoff({})
+        cache_file = cclimits.get_cache_path()
+        cache_file.write_text(json.dumps({"version": 2, "entries": {"claude": {
+            "timestamp": time.time() - 30 * 3600,
+            "data": {"error": "Token expired", "token_status": "expired"},
+        }}}))
+
+        assert cclimits.blocked_result("claude", 600)["error"] == "Rate limited"

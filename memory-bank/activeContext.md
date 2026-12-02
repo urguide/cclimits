@@ -7,6 +7,12 @@
 
 ## Recent Changes (Last 7 Days)
 
+- **2026-12-02**: Rate-limit backoff (`Retry-After` -> `~/.cache/cclimits/backoff`, honoured by both the CLI and
+  the tmux wrapper) plus expired-credential labelling: a failed Claude lookup now checks `expiresAt` and reports
+  `expired` instead of an outage, and the wrapper shows it instead of protecting stale percentages. Triggered by a
+  live incident - nine logged-out hours displayed as `98%/18%(2h/13h)` because Anthropic answers a dead token
+  with 429. Suite 393 -> 454 cases. See `deltas.md`.
+
 - **2026-09-05**: Review hardening: fully isolated tests; fail-closed OAuth locks
   and pre-exchange staging; source-bound Claude refresh; version 2 per-provider
   cache timestamps and locked writes; Codex/Gemini outage classification; stderr

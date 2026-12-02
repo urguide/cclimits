@@ -146,13 +146,21 @@ serve() {
   done <"$file"
 }
 
+# An API failure (❌/ERR) is worth covering with the previous reading: the next
+# attempt may well succeed, and a one-line outage is not information.
 is_transient_field() {
-  local pattern=":[[:space:]]*($ANSI_SGR)*(❌|⏰|ERR|expired)($ANSI_SGR)*([[:space:]]|$)"
+  local pattern=":[[:space:]]*($ANSI_SGR)*(❌|ERR)($ANSI_SGR)*([[:space:]]|$)"
   [[ $1 =~ $pattern ]]
 }
 
+# A dead credential (⏰/expired) is not.  It sits with `no key`: the next poll
+# cannot fix it, so protecting an old reading behind it just hides the one thing
+# the user has to act on.  Anthropic in particular answers a logged-out token
+# with a 429, which used to make nine hours of stale percentages look healthy.
+# Such a field is also refused as a *replacement* — otherwise an old `expired`
+# would smother a later, different failure.
 is_prior_reading() {
-  local pattern=":[[:space:]]*($ANSI_SGR)*(🔑|no key)($ANSI_SGR)*([[:space:]]|$)"
+  local pattern=":[[:space:]]*($ANSI_SGR)*(🔑|no key|⏰|expired)($ANSI_SGR)*([[:space:]]|$)"
   ! is_transient_field "$1" && ! [[ $1 =~ $pattern ]]
 }
 
@@ -290,13 +298,14 @@ if ! all_providers_gated "$now" \
     # provider independently, so healthy providers from the same refresh still
     # advance.
     #
-    # Only transient states qualify: an API error (❌/ERR) or an expired token
-    # (⏰/expired) can succeed on the next attempt, so the last good reading is
-    # worth protecting.  A missing credential (🔑/`no key`) is a stable
-    # configuration state — retrying cannot change it, and treating it as a
-    # failure would reject every refresh forever, freezing the percentages of
-    # the providers that *are* working (e.g. `Grok:no key` in an otherwise
-    # healthy `Claude:…_Codex:…_Grok:no key` line).
+    # Only transient states qualify: an API error (❌/ERR) can succeed on the
+    # next attempt, so the last good reading is worth protecting.  A dead
+    # credential (⏰/expired) and a missing one (🔑/`no key`) are stable
+    # configuration states — retrying cannot change them, so they are displayed
+    # as they are and never used to cover a later failure.  Treating them as
+    # failures would reject every refresh forever and freeze the percentages of
+    # the providers that *are* working; treating them as healthy would keep
+    # nine-hour-old numbers on screen while the account is simply logged out.
     if [ ! -s "$CACHE.tmp" ]; then
       rm -f -- "$CACHE.tmp"
       exit 0

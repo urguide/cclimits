@@ -447,6 +447,34 @@ def rate_limited_result(remaining: int) -> dict:
     }
 
 
+def _stable_credential_error(data: object) -> bool:
+    """True for a failure only the user can fix, not a passing outage."""
+    if not isinstance(data, dict):
+        return False
+    if data.get("token_status") == "expired":
+        return True
+    error = data.get("error")
+    return isinstance(error, str) and error in _NON_TRANSIENT_ERRORS
+
+
+def blocked_result(key: str, remaining: int) -> dict:
+    """What to show for a provider that may not be queried right now.
+
+    A credential problem outranks the rate-limit window currently covering it.
+    Reported as "Rate limited" it reads as transient, which lets the stale
+    fallback print old percentages and the tmux wrapper keep the previous line —
+    exactly how a logged-out account stayed on screen as healthy numbers.
+    Only a cached reading within STALE_CACHE_MAX_AGE qualifies; older is history
+    rather than current state.
+    """
+    entry = _read_cache_entries().get(key)
+    if isinstance(entry, dict) and time.time() - entry["timestamp"] < STALE_CACHE_MAX_AGE:
+        data = entry["data"]
+        if _stable_credential_error(data):
+            return dict(data)
+    return rate_limited_result(remaining)
+
+
 ### OpenRouter Functions
 
 def get_openrouter_credentials() -> str | None:
@@ -944,6 +972,31 @@ def ensure_claude_token(force: bool = False) -> str | None:
             return new_tokens["access_token"] if new_tokens else current or token
 
 
+def claude_token_expired() -> bool:
+    """True when the Claude credential we are about to use is past its own expiry.
+
+    A dead token is the one failure only the user can fix, and this endpoint
+    announces it as a plain 429 — Cloudflare-served, no `anthropic-ratelimit-*`
+    headers — so nothing in the response distinguishes "logged out" from "you
+    polled too hard".  Reading the expiry ourselves is what lets the status line
+    say `expired` instead of holding nine-hour-old percentages on screen.
+
+    Sources that carry no expiry (macOS Keychain entries, `CLAUDE_ACCESS_TOKEN`)
+    answer False: unknown is not expired.  Tokens that came from elsewhere are
+    never judged by a file they didn't come from.
+    """
+    token, cred_path = _get_claude_credential_source()
+    if not token or cred_path is None:
+        return False
+    found = _read_claude_cred_file(cred_path)
+    if not found:
+        return False
+    expires_at = found[2].get("expiresAt")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return False
+    return _is_expired(expires_at / 1000)
+
+
 def _claude_usage_request(token: str) -> HttpResponse:
     headers = {
         "Authorization": f"Bearer {token}",
@@ -951,6 +1004,17 @@ def _claude_usage_request(token: str) -> HttpResponse:
         "Content-Type": "application/json",
     }
     return http_request("https://api.anthropic.com/api/oauth/usage", headers)
+
+
+def _claude_expired(status: int | None = None) -> dict:
+    """No usage to report because the credential itself is dead."""
+    result = {"error": "Token expired", "token_status": "expired",
+              "hint": "Run 'claude' to re-authenticate"}
+    if status not in (None, 401):
+        # Keep what the endpoint actually said: 429-on-a-dead-token is the case
+        # that hid behind an outage for nine hours, and it should stay visible.
+        result["http_status"] = status
+    return result
 
 
 def get_claude_usage() -> dict:
@@ -994,19 +1058,26 @@ def get_claude_usage() -> dict:
             }
 
         return result
-    elif status == 401:
-        return {"error": "Token expired", "hint": "Run 'claude' to re-authenticate"}
     elif status == 429:
         # This endpoint locks a token out for tens of minutes and says exactly
         # how long, so its clock wins.  Recording the deadline is what lets
         # `main()` stop asking instead of re-entering the block next poll.
         wait = note_backoff("claude", parse_retry_after(response.headers.get("retry-after")))
+        if claude_token_expired():
+            return _claude_expired(status)
         return {
             "error": "HTTP 429",
             "details": str(data)[:200],
             "rate_limited": True,
             "retry_in": wait,
         }
+    elif status == 401 or claude_token_expired():
+        # Any rejection with an expired credential in hand is a login problem,
+        # whether or not the endpoint had the courtesy to say 401.  Marking it
+        # `token_status: expired` also keeps it out of the stale fallback and out
+        # of the tmux last-good merge, so a logged-out account stops rendering as
+        # healthy numbers it hasn't had for hours.
+        return _claude_expired(status)
     else:
         return {"error": f"HTTP {status}", "details": str(data)[:200]}
 
@@ -3420,7 +3491,7 @@ Example Output:
             # last good reading.  One small file read per provider, no network.
             wait = backoff_remaining(pkey)
             if wait:
-                results[pkey] = rate_limited_result(wait)
+                results[pkey] = blocked_result(pkey, wait)
                 continue
             work.append((pkey, globals()[p["fetch"]]))
 

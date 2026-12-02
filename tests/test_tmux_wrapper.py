@@ -136,11 +136,11 @@ fi
 
 
 def test_plain_text_failure_does_not_replace_good_cache(tmp_path):
-    """Compact `expired` output receives the same protection as emoji errors."""
+    """Compact `ERR` output receives the same protection as the emoji form."""
     state = tmp_path / "fail"
     cclimits = _write_executable(tmp_path / "fake-cclimits", f"""
 if [ -f {state!s} ]; then
-  printf 'Grok:expired\\n'
+  printf 'Grok:ERR\n'
 else
   printf 'Grok:55%%(7d)\\n'
 fi
@@ -163,7 +163,7 @@ def test_failed_provider_does_not_freeze_healthy_providers(tmp_path):
     state = tmp_path / "second"
     cclimits = _write_executable(tmp_path / "fake-cclimits", f"""
 if [ -f {state!s} ]; then
-  printf 'Claude:expired_Codex:12%%(7d)_Grok:0%%(7d)\\n'
+  printf 'Claude:ERR_Codex:12%%(7d)_Grok:0%%(7d)\n'
 else
   printf 'Claude:40%%(2h)_Codex:11%%(7d)_Grok:22%%(8h)\\n'
 fi
@@ -243,13 +243,13 @@ fi
 @pytest.mark.parametrize("before,after,expected", [
     ("Claude: 40% (5h) ✅ | Grok: 22% (7d) ✅",
      "Claude: ⏰ | Grok: 0% (7d) ✅",
-     "Claude: 40% (5h) ✅ | Grok: 0% (7d) ✅"),
+     "Claude: ⏰ | Grok: 0% (7d) ✅"),
     ("Claude: 40% ✅ | Gemini: ( Flash 25% ✅ | Pro 50% ✅ ) | Grok: 22% ✅",
      "Claude: 41% ✅ | Gemini: ❌ | Grok: 0% ✅",
      "Claude: 41% ✅ | Gemini: ( Flash 25% ✅ | Pro 50% ✅ ) | Grok: 0% ✅"),
     ("Claude: 40% ✅ | Gemini: ( Flash 25% ✅ | Pro 50% ✅ ) | Grok: 22% ✅",
      "Claude: ⏰ | Gemini: ( Flash 26% ✅ | Pro 51% ✅ ) | Grok: 0% ✅",
-     "Claude: 40% ✅ | Gemini: ( Flash 26% ✅ | Pro 51% ✅ ) | Grok: 0% ✅"),
+     "Claude: ⏰ | Gemini: ( Flash 26% ✅ | Pro 51% ✅ ) | Grok: 0% ✅"),
     ("Claude: 99% 🔴 | Grok: 22% ✅",
      "Claude: 100% ❌ | Grok: 0% ✅",
      "Claude: 100% ❌ | Grok: 0% ✅"),
@@ -258,10 +258,10 @@ fi
      "Claude: 41% ✅ | Grok: 🔑"),
     ("Claude: \033[32m40%\033[0m | Grok: \033[32m22%\033[0m",
      "Claude: \033[33mexpired\033[0m | Grok: \033[32m0%\033[0m",
-     "Claude: \033[32m40%\033[0m | Grok: \033[32m0%\033[0m"),
+     "Claude: \033[33mexpired\033[0m | Grok: \033[32m0%\033[0m"),
     ("Claude:\033[32m40%\033[0m_Grok:\033[32m22%\033[0m",
      "Claude:\033[33mexpired\033[0m_Grok:\033[32m0%\033[0m",
-     "Claude:\033[32m40%\033[0m_Grok:\033[32m0%\033[0m"),
+     "Claude:\033[33mexpired\033[0m_Grok:\033[32m0%\033[0m"),
 ])
 def test_last_good_merge_supports_both_oneline_formats(tmp_path, before, after, expected):
     state = tmp_path / "second"
@@ -489,13 +489,13 @@ def test_separator_is_not_written_to_the_cache(tmp_path):
 
 
 def test_separator_does_not_break_transient_failure_protection(tmp_path):
-    """The last-good grep matches the raw `:expired(_|$)` form.  A separator
-    written into the cache would make it unmatchable, so an outage would start
+    """The last-good test matches the raw `:ERR(_|$)` form.  A separator written
+    into the cache would make it unmatchable, so an outage would start
     overwriting good readings the moment a user configured one."""
     state = tmp_path / "fail"
     cclimits = _write_executable(tmp_path / "fake-cclimits", f"""
 if [ -f {state!s} ]; then
-  printf 'Claude:10%%(2h)_Grok:expired\\n'
+  printf 'Claude:10%%(2h)_Grok:ERR\n'
 else
   printf 'Claude:10%%(2h)_Grok:55%%(7d)\\n'
 fi
@@ -560,6 +560,57 @@ printf x >> {calls!s}
 printf '{out}\n'
 """)
 
+
+
+def test_expired_credential_replaces_the_stale_reading(tmp_path):
+    """A dead credential is shown, not hidden behind the last good percentage.
+
+    Anthropic answers a logged-out OAuth token with a 429, which reads as an
+    outage: protecting the previous reading there kept nine-hour-old numbers on
+    the status line while the account was simply logged out.
+    """
+    state = tmp_path / "loggedout"
+    cclimits = _write_executable(tmp_path / "fake-cclimits", f'''
+if [ -f {state!s} ]; then
+  printf 'Claude:expired_Codex:12%%(7d)\n'
+else
+  printf 'Claude:40%%(2h)_Codex:11%%(7d)\n'
+fi
+''')
+    args = "--claude --codex"
+    _run_wrapper(tmp_path, cclimits, args=args)
+    _wait_for_output(tmp_path, cclimits, args=args, expected="Claude:40%(2h)_Codex:11%(7d)")
+    state.touch()
+
+    for lease in tmp_path.glob("*.lease"):
+        lease.unlink()
+    _run_wrapper(tmp_path, cclimits, args=args)
+    # Codex is healthy and keeps advancing; Claude's own auth state beats the
+    # percentage it used to have.
+    _wait_for_output(tmp_path, cclimits, args=args, expected="Claude:expired_Codex:12%(7d)")
+
+
+def test_expired_credential_is_not_reused_as_a_prior_reading(tmp_path):
+    """An earlier `expired` must not smother a later, different failure."""
+    state = tmp_path / "second"
+    cclimits = _write_executable(tmp_path / "fake-cclimits", f'''
+if [ -f {state!s} ]; then
+  printf 'Claude:ERR_Grok:20%%(3d)\n'
+else
+  printf 'Claude:expired_Grok:10%%(3d)\n'
+fi
+''')
+    args = "--claude --grok"
+    _run_wrapper(tmp_path, cclimits, args=args)
+    _wait_for_output(tmp_path, cclimits, args=args, expected="Claude:expired_Grok:10%(3d)")
+    state.touch()
+
+    for lease in tmp_path.glob("*.lease"):
+        lease.unlink()
+    _run_wrapper(tmp_path, cclimits, args=args)
+    # Nothing good exists to substitute for the outage, so `ERR` shows rather
+    # than resurrecting `expired`.
+    _wait_for_output(tmp_path, cclimits, args=args, expected="Claude:ERR_Grok:20%(3d)")
 
 def test_rate_limited_view_skips_the_lookup(tmp_path):
     """Polling through a 429 block re-enters it, so don't poll at all.

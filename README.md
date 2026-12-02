@@ -404,6 +404,7 @@ Override via environment variables:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `CCLIMITS_TMUX_TTL` | `180` | Seconds before the cache is refreshed |
+| `CCLIMITS_TMUX_BACKOFF` | `~/.cache/cclimits/backoff` | Rate-limit deadlines written by `cclimits`; while every provider in view is inside one, no lookup is attempted |
 | `CCLIMITS_TMUX_WATCH_INTERVAL` | `2` | Seconds between complete status-line emissions |
 | `CCLIMITS_TMUX_PLACEHOLDER` | `cclimits...` | Line shown until the first lookup lands (set empty to disable) |
 | `CCLIMITS_TMUX_ERROR` | `cclimits!` | Line shown when the wrapper itself cannot run (corrupt/truncated install) |
@@ -464,11 +465,18 @@ write-back to the official CLI without sending a model prompt or consuming
 Grok Build credits. That trigger recognises both the `Grok` label and its
 `--icons` glyph, so enabling icons does not disable auto-refresh.
 
-A provider that reports a *transient* failure — an API error (`ERR`) or an
-expired token (`expired`) — keeps its own last good reading, while healthy
-providers from the same refresh still update. A missing credential (`no key`)
-is not transient and is accepted normally, so choosing not to log in replaces
-that provider's old reading without freezing the providers that do work.
+A provider that reports an *outage* (`❌` / `ERR`) keeps its own last good
+reading, while healthy providers from the same refresh still update.
+
+A credential problem is not an outage. A dead token (`⏰` / `expired`) and a
+missing one (`🔑` / `no key`) are displayed as they are, and are never used to
+cover a later failure either — the next poll cannot fix them, so protecting an
+old reading behind one only hides the thing you can act on. This matters more
+than it sounds: Anthropic answers a logged-out Claude token with a `429`, which
+reads as an outage, so a nine-hour-logged-out account stayed on the status line
+as healthy percentages. Claude's expiry is therefore read from its own credential
+file (`expiresAt`) whenever a lookup fails, and an expired credential is reported
+as expired whatever status code came back.
 
 This works with both `--compact` (`_` separators) and normal `--oneline`
 (` | ` separators), including `--icons` and `--noemoji`. Gemini's internal tier
@@ -507,8 +515,44 @@ silent one:
   A `.lease`/`.lock` pair with no accompanying `.cache` file means every
   refresh is failing.
 
-### Notes
+### Rate-limit backoff
 
+The usage endpoints are not built for polling, and Claude's is the harshest:
+`/api/oauth/usage` locks a token out after a handful of requests and answers
+`429` with a `Retry-After` measured in tens of minutes. A client that ignores
+that header and retries on its usual interval never leaves the block — it
+re-enters it one cycle later, forever — and the status line keeps serving
+whatever it read before the lockout, which looks identical to a live reading.
+
+`Retry-After` is therefore stored as state, per provider, in
+`~/.cache/cclimits/backoff` (one `provider epoch seconds` line each, so the tmux
+wrapper can honour it without JSON tooling):
+
+- A `429` records the window the endpoint asked for, clamped to 30s–1h — the same
+  ceiling Claude Code applies to itself. A `429` with no header doubles from the
+  previous window starting at 300s, so a persistently refusing endpoint is
+  probed less over time instead of harder.
+- `cclimits` does not query a provider inside its window at all, and reports
+  `Rate limited` with `retry_in` instead; the stale-cache fallback still shows
+  the last good reading meanwhile, and other providers advance normally.
+- `cclimits-tmux` skips the refresh outright only when *every* provider in the
+  view is gated; if one is free the lookup still runs, because `cclimits` skips
+  the blocked provider by itself. The lease is left alone while gated, so the
+  first tick after a deadline lifts refreshes immediately.
+- A successful lookup clears the deadline. A credential error outranks it: while
+  a provider is blocked, a cached `expired` / `no key` state is still what gets
+  shown, so logging out is never hidden behind a rate-limit message.
+
+To force an immediate retry (after re-authenticating, for example):
+
+```bash
+rm ~/.cache/cclimits/backoff
+```
+
+Opt out of the whole mechanism with `CCLIMITS_NO_BACKOFF=1`, which restores
+query-on-every-run behaviour.
+
+### Notes
 - `status-interval` (default 15s) controls how often tmux *reads* the cache;
   `CCLIMITS_TMUX_TTL` controls how often the API is actually queried. Leaving
   `status-interval` low is cheap — a cache hit is just a file read.
@@ -610,6 +654,9 @@ Details:
   are skipped. Live read-only usage checks still work.
 - Opt out with `CCLIMITS_NO_TOKEN_REFRESH=1` to restore the previous
   read-only behaviour.
+- Opt out of the rate-limit backoff (the `~/.cache/cclimits/backoff` deadlines the
+  CLI and the tmux wrapper both honour) with `CCLIMITS_NO_BACKOFF=1`. Deleting
+  that file forces an immediate retry without disabling the mechanism.
 
 ### Antigravity Authentication
 
