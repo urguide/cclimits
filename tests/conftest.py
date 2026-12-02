@@ -24,6 +24,10 @@ def isolated_cache(tmp_path, monkeypatch):
     cache_dir = tmp_path / "cclimits-cache"
     monkeypatch.setattr(cclimits, "CACHE_DIR", cache_dir)
     monkeypatch.setattr(cclimits, "CACHE_FILE", cache_dir / "usage.json")
+    # A developer running the suite while actually rate-limited has a live
+    # deadline in the real cache dir; without this, every backoff assertion
+    # inherits their account's state.
+    monkeypatch.setattr(cclimits, "BACKOFF_FILE", cache_dir / "backoff")
 
 
 @pytest.fixture(autouse=True)

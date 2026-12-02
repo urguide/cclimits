@@ -79,6 +79,17 @@ LEASE="$CACHE.lease"
 # lookup for a new argument set runs in the background.
 DISPLAY_CACHE="${TMPDIR:-/tmp}/cclimits-tmux.$(id -u).display.cache"
 DISPLAY_TMP="$DISPLAY_CACHE.$BASHPID.tmp"
+# cclimits records a per-provider rate-limit deadline whenever an endpoint
+# answers 429; Anthropic's `Retry-After` runs to tens of minutes, so polling on
+# the normal TTL re-enters that block instead of leaving it.  When every provider
+# this view asks for is still inside its window, the refresh is skipped outright.
+# Only lines of `provider epoch seconds` are understood; anything else is
+# ignored, so an older or half-written file can never wedge the status line.
+BACKOFF_FILE=${CCLIMITS_TMUX_BACKOFF:-$HOME/.cache/cclimits/backoff}
+# cclimits' provider flags, so the gate can tell a provider apart from
+# `--oneline both` or `--compact`.  A key missing from this list only costs the
+# optimisation: the view then counts as not-gated and polls exactly as before.
+PROVIDER_KEYS="claude codex gemini zai openrouter kimi antigravity synthetic grok"
 GROK_CMD=${GROK_BIN:-grok}
 # cod-twitter, the --icons label for Grok.  Kept as an escape rather than a
 # literal so this file stays legible in an editor without a patched font.
@@ -201,6 +212,36 @@ merge_last_good() {
   printf '%s\n' "$merged" >"$output_file"
 }
 
+# True when every provider this view asks for is inside a rate-limit window.
+#
+# Only the keys cclimits actually recognises are consulted: the argument list
+# also carries values and plain flags (`--oneline both`, `--compact`), and
+# counting those as ungated providers would leave the usual status-line view
+# forever "not gated" and defeat the check.  Conversely a *real* provider that
+# the file says nothing about is free — one Claude block must not freeze Codex —
+# so partial gating still spawns cclimits, which skips the gated provider itself
+# and refreshes the healthy ones.  That is why the deadline is per provider.
+all_providers_gated() {
+  local now=$1 arg key until gated="" matched=0
+  local -a want=()
+  for arg in $ARGS; do
+    [[ $arg == --[a-z]* ]] || continue
+    key=${arg#--}
+    case " $PROVIDER_KEYS " in *" $key "*) want+=("$key") ;; esac
+  done
+  (( ${#want[@]} )) || return 1
+  [ -r "$BACKOFF_FILE" ] || return 1
+  while read -r key until _; do
+    [[ $key =~ ^[a-z][a-z0-9_]*$ && $until =~ ^[0-9]+$ ]] || continue
+    (( until > now )) && gated+=" $key"
+  done <"$BACKOFF_FILE"
+  for key in "${want[@]}"; do
+    matched=1
+    case " $gated " in *" $key "*) ;; *) return 1 ;; esac
+  done
+  (( matched ))
+}
+
 # Serve a value immediately. The stable display cache prevents a blank status
 # line when arguments change or an argument-keyed cache has not been built yet.
 if [ -s "$CACHE" ]; then
@@ -209,8 +250,13 @@ elif [ -s "$DISPLAY_CACHE" ]; then
   serve "$DISPLAY_CACHE"
 fi
 
-# Refresh only if no lookup has been attempted within the last TTL seconds.
-if [ ! -f "$LEASE" ] || [ $(( $(date +%s) - $(stat -c %Y -- "$LEASE") )) -ge "$TTL" ]; then
+# Refresh only if no lookup has been attempted within the last TTL seconds, and
+# the endpoints will actually answer.  The lease is deliberately left alone while
+# gated, so the first tick after a deadline lifts refreshes at once instead of
+# waiting out another TTL.
+now=$(date +%s)
+if ! all_providers_gated "$now" \
+   && { [ ! -f "$LEASE" ] || [ $(( now - $(stat -c %Y -- "$LEASE") )) -ge "$TTL" ]; }; then
   (
     flock -n 9 || exit 0
     # Claim the lease before querying so panes starting up in parallel back

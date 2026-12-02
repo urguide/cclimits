@@ -30,7 +30,7 @@ def _clean_env() -> dict[str, str]:
     for var in ("CCLIMITS_TMUX_SEP", "CCLIMITS_TMUX_PLACEHOLDER",
                 "CCLIMITS_TMUX_ERROR", "CCLIMITS_TMUX_WATCH_INTERVAL",
                 "CCLIMITS_TMUX_ARGS", "CCLIMITS_TMUX_TTL",
-                "CCLIMITS_BIN", "GROK_BIN"):
+                "CCLIMITS_TMUX_BACKOFF", "CCLIMITS_BIN", "GROK_BIN"):
         env.pop(var, None)
     return env
 
@@ -43,6 +43,9 @@ def _run_wrapper(tmp_path: Path, cclimits: Path, *, args: str, grok: Path | None
         "CCLIMITS_BIN": str(cclimits),
         "CCLIMITS_TMUX_ARGS": args,
         "CCLIMITS_TMUX_TTL": "3600",
+        # Never let a real ~/.cache/cclimits/backoff — which a developer who is
+        # actually rate-limited right now has — suppress these refreshes.
+        "CCLIMITS_TMUX_BACKOFF": str(tmp_path / "backoff"),
         "GROK_BIN": str(tmp_path / "no-real-grok"),
     })
     if grok:
@@ -537,3 +540,116 @@ def test_separator_applies_in_watch_mode(tmp_path):
     )
     assert set(lines) <= {"WARMING", expected}
     assert lines[-1] == expected
+
+
+def _write_gate(tmp_path: Path, *lines: str) -> Path:
+    """Stand in for cclimits' rate-limit deadline file (~/.cache/cclimits/backoff)."""
+    gate = tmp_path / "backoff"
+    gate.write_text("".join(line + "\n" for line in lines))
+    return gate
+
+
+def _reset_lease(tmp_path: Path) -> None:
+    for lease in tmp_path.glob("*.lease"):
+        lease.unlink()
+
+
+def _counting_cclimits(tmp_path: Path, out: str, calls: Path) -> Path:
+    return _write_executable(tmp_path / "fake-cclimits", f"""
+printf x >> {calls!s}
+printf '{out}\n'
+""")
+
+
+def test_rate_limited_view_skips_the_lookup(tmp_path):
+    """Polling through a 429 block re-enters it, so don't poll at all.
+
+    Anthropic answers `Retry-After` in tens of minutes while the wrapper's TTL is
+    minutes: without the gate the status line spends the whole block locked out
+    and shows a frozen reading the user can't tell apart from a live one.
+    """
+    calls = tmp_path / "calls"
+    cclimits = _counting_cclimits(tmp_path, "Claude:40%%(2h)", calls)
+    _run_wrapper(tmp_path, cclimits, args="--claude")
+    _wait_for_output(tmp_path, cclimits, args="--claude", expected="Claude:40%(2h)")
+    calls.write_text("")
+    _write_gate(tmp_path, f"claude {int(time.time()) + 3600} 1800")
+
+    for _ in range(3):
+        _reset_lease(tmp_path)
+        _run_wrapper(tmp_path, cclimits, args="--claude")
+    time.sleep(0.3)
+
+    assert not calls.exists() or calls.read_text() == ""
+    assert _run_wrapper(tmp_path, cclimits, args="--claude").strip() == "Claude:40%(2h)"
+
+
+def test_gate_survives_other_flags_in_the_view(tmp_path):
+    """`--oneline both` carries a value and non-provider flags.
+
+    Treating every `--word` as a provider would find `oneline` and `compact`
+    ungated and poll straight through the block for the common status-line view.
+    """
+    calls = tmp_path / "calls"
+    cclimits = _counting_cclimits(tmp_path, "Claude:40%%(2h)_Codex:11%%(7d)", calls)
+    args = "--claude --codex --oneline both --compact --resets --icons"
+    _run_wrapper(tmp_path, cclimits, args=args)
+    _wait_for_output(tmp_path, cclimits, args=args, expected="Claude:40%(2h)_Codex:11%(7d)")
+    calls.write_text("")
+    _write_gate(tmp_path, f"claude {int(time.time()) + 3600} 1800", f"codex {int(time.time()) + 3600} 900")
+
+    _reset_lease(tmp_path)
+    _run_wrapper(tmp_path, cclimits, args=args)
+    time.sleep(0.3)
+
+    assert not calls.exists() or calls.read_text() == ""
+
+
+def test_partial_gate_still_refreshes_healthy_providers(tmp_path):
+    """A Claude block must not stop Codex from advancing."""
+    calls = tmp_path / "calls"
+    cclimits = _counting_cclimits(tmp_path, "Claude:40%%(2h)_Codex:11%%(7d)", calls)
+    _run_wrapper(tmp_path, cclimits, args="--claude --codex")
+    _wait_for_output(
+        tmp_path, cclimits, args="--claude --codex", expected="Claude:40%(2h)_Codex:11%(7d)"
+    )
+    calls.write_text("")
+    _write_gate(tmp_path, f"claude {int(time.time()) + 3600} 1800")
+
+    _reset_lease(tmp_path)
+    _run_wrapper(tmp_path, cclimits, args="--claude --codex")
+    time.sleep(0.3)
+
+    assert calls.read_text() == "x"
+
+
+def test_lapsed_gate_stops_blocking(tmp_path):
+    calls = tmp_path / "calls"
+    cclimits = _counting_cclimits(tmp_path, "Claude:40%%(2h)", calls)
+    _run_wrapper(tmp_path, cclimits, args="--claude")
+    _wait_for_output(tmp_path, cclimits, args="--claude", expected="Claude:40%(2h)")
+    calls.write_text("")
+    _write_gate(tmp_path, f"claude {int(time.time()) - 1} 1800")
+
+    _reset_lease(tmp_path)
+    _run_wrapper(tmp_path, cclimits, args="--claude")
+    time.sleep(0.3)
+
+    assert calls.read_text() == "x"
+
+
+def test_unreadable_gate_file_cannot_wedge_the_status_line(tmp_path):
+    """Half-written or foreign files must never freeze the display."""
+    calls = tmp_path / "calls"
+    cclimits = _counting_cclimits(tmp_path, "Claude:40%%(2h)", calls)
+    _run_wrapper(tmp_path, cclimits, args="--claude")
+    _wait_for_output(tmp_path, cclimits, args="--claude", expected="Claude:40%(2h)")
+    calls.write_text("")
+    _write_gate(tmp_path, "claude not-a-number 900", "garbage", "", f"# claude {int(time.time()) + 3600}")
+
+    _reset_lease(tmp_path)
+    _run_wrapper(tmp_path, cclimits, args="--claude")
+    time.sleep(0.3)
+
+    assert calls.read_text() == "x"
+    assert _run_wrapper(tmp_path, cclimits, args="--claude").strip() == "Claude:40%(2h)"

@@ -466,3 +466,130 @@ class TestReadCacheMaxAge:
     def test_malformed_entry_is_a_cache_miss(self, entry):
         cclimits.get_cache_path().write_text(json.dumps({"version": 2, "entries": {"claude": entry}}))
         assert cclimits.read_cache(60) is None
+
+
+class TestParseRetryAfter:
+    """Retry-After is the whole basis for the backoff window, both header forms."""
+
+    @pytest.mark.parametrize("value,expected", [
+        ("3048", 3048),
+        ("0", 0),
+        (" 12 ", 12),
+        (12, 12),
+        ("garbage", None),
+        ("", None),
+        (None, None),
+        (True, None),
+    ])
+    def test_delta_seconds_and_junk(self, value, expected):
+        assert cclimits.parse_retry_after(value) == expected
+
+    def test_http_date_form(self):
+        when = datetime.now(timezone.utc) + timedelta(minutes=20)
+        header = when.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+        assert 1100 <= cclimits.parse_retry_after(header) <= 1200
+
+    def test_http_date_already_past_is_not_negative(self):
+        header = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+        assert cclimits.parse_retry_after(header) == 0
+
+
+class TestRateLimitBackoff:
+    """The deadline is state: recorded, honoured, and dropped on success."""
+
+    def test_server_window_is_applied(self):
+        assert cclimits.note_backoff("claude", 1234) == 1234
+        assert 1200 <= cclimits.backoff_remaining("claude") <= 1234
+
+    def test_window_is_clamped_to_the_bounds(self):
+        assert cclimits.note_backoff("claude", 1) == cclimits.MIN_BACKOFF
+        assert cclimits.note_backoff("claude", 999_999) == cclimits.MAX_BACKOFF
+
+    def test_missing_header_starts_at_the_default(self):
+        assert cclimits.note_backoff("claude") == cclimits.DEFAULT_BACKOFF
+
+    def test_repeated_failure_without_a_header_doubles(self):
+        assert cclimits.note_backoff("claude") == cclimits.DEFAULT_BACKOFF
+        assert cclimits.note_backoff("claude") == cclimits.DEFAULT_BACKOFF * 2
+        assert cclimits.note_backoff("claude") == cclimits.DEFAULT_BACKOFF * 4
+
+    def test_doubling_stops_at_the_cap(self):
+        for _ in range(6):
+            waited = cclimits.note_backoff("claude")
+        assert waited == cclimits.MAX_BACKOFF
+
+    def test_success_clears_it(self):
+        cclimits.note_backoff("claude", 600)
+        cclimits.clear_backoff("claude")
+
+        assert cclimits.backoff_remaining("claude") == 0
+
+    def test_unknown_and_expired_providers_are_open(self):
+        assert cclimits.backoff_remaining("claude") == 0
+        cclimits._write_backoff({"claude": {"until": time.time() - 5, "seconds": 300}})
+
+        assert cclimits.backoff_remaining("claude") == 0
+
+    def test_providers_are_gated_independently(self):
+        cclimits.note_backoff("claude", 900)
+
+        assert cclimits.backoff_remaining("claude") > 0
+        assert cclimits.backoff_remaining("codex") == 0
+
+    def test_file_is_line_oriented_for_the_tmux_wrapper(self):
+        """bin/cclimits-tmux parses `provider epoch seconds` with `read` alone."""
+        cclimits.note_backoff("claude", 900)
+
+        fields = cclimits.BACKOFF_FILE.read_text().split()
+
+        assert fields[0] == "claude"
+        assert int(fields[1]) > time.time()
+        assert fields[2] == "900"
+        assert cclimits.BACKOFF_FILE.stat().st_mode & 0o077 == 0
+
+    def test_expired_entries_stop_accruing_after_one_window(self):
+        now = time.time()
+        cclimits._write_backoff({
+            "claude": {"until": now - 4000, "seconds": 1800},   # lapsed, history dead
+            "codex": {"until": now - 60, "seconds": 1800},      # lapsed, still history
+        })
+
+        cclimits.note_backoff("grok", 60)
+
+        gates = cclimits._read_backoff()
+        assert "claude" not in gates
+        assert "codex" in gates
+
+    def test_lapsed_history_still_seeds_the_next_window(self):
+        now = time.time()
+        cclimits._write_backoff({"claude": {"until": now - 60, "seconds": 600}})
+
+        assert cclimits.note_backoff("claude") == 1200
+
+    def test_malformed_lines_are_ignored_not_fatal(self):
+        cclimits.BACKOFF_FILE.parent.mkdir(parents=True, exist_ok=True)
+        cclimits.BACKOFF_FILE.write_text(
+            "not-a-line\n"
+            "claude soon\n"
+            "codex 99999999999999 abc\n"
+            "-1 -2\n"
+        )
+
+        assert cclimits.backoff_remaining("claude") == 0
+        assert cclimits._read_backoff()["codex"]["seconds"] == 0
+
+    def test_opt_out_disables_gating_entirely(self, monkeypatch):
+        monkeypatch.setenv("CCLIMITS_NO_BACKOFF", "1")
+
+        assert cclimits.note_backoff("claude", 600) == 0
+        assert cclimits.backoff_remaining("claude") == 0
+        assert not cclimits.BACKOFF_FILE.exists()
+
+    def test_gated_result_qualifies_for_the_stale_fallback(self):
+        """If it didn't read as transient, the status line would lose its numbers."""
+        result = cclimits.rate_limited_result(900)
+
+        assert result["retry_in"] == 900
+        assert cclimits._is_transient_error(result) is True

@@ -14,6 +14,10 @@ from cclimits import (
     NO_CREDS_ERROR,
     _is_transient_error,
     get_claude_usage,
+    HttpResponse,
+    backoff_remaining,
+    DEFAULT_BACKOFF,
+    MAX_BACKOFF,
     get_codex_usage,
     get_gemini_usage,
     get_antigravity_credentials,
@@ -30,11 +34,11 @@ class TestGetClaudeUsage:
     """Tests for get_claude_usage() function."""
 
     @patch('cclimits.ensure_claude_token')
-    @patch('cclimits.http_get')
+    @patch('cclimits.http_request')
     def test_successful_usage(self, mock_get, mock_creds):
         """Test successful Claude usage retrieval."""
         mock_creds.return_value = "test-token"
-        mock_get.return_value = (200, {
+        mock_get.return_value = HttpResponse(200, {
             "five_hour": {
                 "utilization": 45.5,
                 "resets_at": "2025-01-02T10:30:00Z"
@@ -46,7 +50,7 @@ class TestGetClaudeUsage:
             "seven_day_opus": {
                 "utilization": 30.0
             }
-        })
+        }, {})
 
         result = get_claude_usage()
 
@@ -58,11 +62,11 @@ class TestGetClaudeUsage:
         assert result["opus"]["used"] == "30.0%"
 
     @patch('cclimits.ensure_claude_token')
-    @patch('cclimits.http_get')
+    @patch('cclimits.http_request')
     def test_expired_token(self, mock_get, mock_creds):
         """Test handling expired token."""
         mock_creds.return_value = "expired-token"
-        mock_get.return_value = (401, "Unauthorized")
+        mock_get.return_value = HttpResponse(401, "Unauthorized", {})
 
         result = get_claude_usage()
 
@@ -80,11 +84,11 @@ class TestGetClaudeUsage:
         assert "authenticate first" in result["hint"]
 
     @patch('cclimits.ensure_claude_token')
-    @patch('cclimits.http_get')
+    @patch('cclimits.http_request')
     def test_http_error(self, mock_get, mock_creds):
         """Test HTTP error response."""
         mock_creds.return_value = "test-token"
-        mock_get.return_value = (500, "Internal Server Error")
+        mock_get.return_value = HttpResponse(500, "Internal Server Error", {})
 
         result = get_claude_usage()
 
@@ -92,23 +96,84 @@ class TestGetClaudeUsage:
         assert "Internal Server Error" in result["details"][:50]
 
     @patch('cclimits.ensure_claude_token')
-    @patch('cclimits.http_get')
+    @patch('cclimits.http_request')
     def test_partial_data(self, mock_get, mock_creds):
         """Test when only partial data is returned."""
         mock_creds.return_value = "test-token"
-        mock_get.return_value = (200, {
+        mock_get.return_value = HttpResponse(200, {
             "five_hour": {
                 "utilization": 50.0,
                 "resets_at": "2025-01-02T10:00:00Z"
             }
             # Missing seven_day data
-        })
+        }, {})
 
         result = get_claude_usage()
 
         assert result["status"] == "ok"
         assert "five_hour" in result
         assert "seven_day" not in result
+
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_429_makes_retry_after_the_next_allowed_probe(self, mock_get, mock_creds):
+        """The endpoint's clock, not ours: a 429 has to buy silence, not a retry."""
+        mock_creds.return_value = "test-token"
+        mock_get.return_value = HttpResponse(
+            429, {"error": {"type": "rate_limit_error"}}, {"retry-after": "1834"}
+        )
+
+        result = get_claude_usage()
+
+        assert result["error"] == "HTTP 429"
+        assert result["rate_limited"] is True
+        assert 1800 <= result["retry_in"] <= 1834
+        assert 1800 <= backoff_remaining("claude") <= 1834
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_429_retry_after_capped_at_one_hour(self, mock_get, mock_creds):
+        """Claude Code's own ceiling: re-probing hourly re-records anyway."""
+        mock_creds.return_value = "test-token"
+        mock_get.return_value = HttpResponse(429, "nope", {"retry-after": "86400"})
+
+        assert get_claude_usage()["retry_in"] == MAX_BACKOFF
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_429_without_retry_after_uses_default_window(self, mock_get, mock_creds):
+        mock_creds.return_value = "test-token"
+        mock_get.return_value = HttpResponse(429, "Too Many Requests", {})
+
+        assert get_claude_usage()["retry_in"] == DEFAULT_BACKOFF
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_headerless_429_repeats_back_off_further(self, mock_get, mock_creds):
+        """An endpoint that keeps refusing gets less traffic, not the same."""
+        mock_creds.return_value = "test-token"
+        mock_get.return_value = HttpResponse(429, "Too Many Requests", {})
+
+        first = get_claude_usage()["retry_in"]
+        second = get_claude_usage()["retry_in"]
+
+        assert second == first * 2
+
+    @patch('cclimits.ensure_claude_token')
+    @patch('cclimits.http_request')
+    def test_success_clears_the_deadline(self, mock_get, mock_creds):
+        mock_creds.return_value = "test-token"
+        mock_get.return_value = HttpResponse(429, "Too Many Requests", {})
+        get_claude_usage()
+        assert backoff_remaining("claude") > 0
+
+        mock_get.return_value = HttpResponse(200, {
+            "five_hour": {"utilization": 10.0, "resets_at": "2025-01-02T10:30:00Z"}
+        }, {})
+
+        assert get_claude_usage()["status"] == "ok"
+        assert backoff_remaining("claude") == 0
 
 
 class TestGetCodexUsage:

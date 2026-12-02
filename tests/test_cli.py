@@ -881,3 +881,86 @@ class TestStaleCacheFallback:
                 result = json.loads(capsys.readouterr().out)
                 assert result["claude"]["stale_age_seconds"] == 2000
                 assert result["zai"]["stale_age_seconds"] == 1000
+
+
+class TestRateLimitBackoffGate:
+    """A 429 has to stop the traffic, not just annotate this one reading.
+
+    Anthropic's usage endpoint locks a token out for tens of minutes; a poller
+    that carries on asking every TTL re-enters the block instead of leaving it,
+    which is how a status line ends up frozen on a stale percentage.
+    """
+
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude'])
+    def test_gated_provider_is_not_fetched(self, mock_claude, capsys):
+        import cclimits
+        cclimits.note_backoff("claude", 1800)
+
+        main()
+
+        mock_claude.assert_not_called()
+        assert "Rate limited" in capsys.readouterr().out
+
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude'])
+    def test_gated_provider_still_serves_the_last_good_reading(self, mock_claude, capsys):
+        import cclimits
+        cclimits.write_cache({"claude": {"status": "ok", "five_hour": {"used": "45.5%"}}})
+        cclimits.note_backoff("claude", 1800)
+
+        main()
+
+        out = capsys.readouterr().out
+        mock_claude.assert_not_called()
+        assert "45.5%" in out
+        assert "Stale fallback" in out
+
+    @patch('cclimits.get_codex_usage')
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude', '--codex'])
+    def test_one_gated_provider_does_not_gate_the_other(self, mock_claude, mock_codex, capsys):
+        """Per-provider deadlines exist so a Claude outage can't freeze Codex."""
+        import cclimits
+        mock_codex.return_value = {"status": "ok", "primary_window": {"used": "35.0%"}}
+        cclimits.note_backoff("claude", 1800)
+
+        main()
+
+        mock_claude.assert_not_called()
+        mock_codex.assert_called_once()
+
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude', '--json'])
+    def test_json_reports_the_window_not_a_bare_error(self, mock_claude, capsys):
+        import cclimits
+        cclimits.note_backoff("claude", 1800)
+
+        main()
+
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["claude"]["rate_limited"] is True
+        assert 1700 <= payload["claude"]["retry_in"] <= 1800
+        mock_claude.assert_not_called()
+
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude', '--oneline', '--compact'])
+    def test_compact_output_keeps_the_failure_marker_the_wrapper_greps(self, mock_claude, capsys):
+        """`ERR` is what bin/cclimits-tmux recognises as 'keep last good line'."""
+        import cclimits
+        cclimits.note_backoff("claude", 1800)
+
+        main()
+
+        assert "ERR" in capsys.readouterr().out
+
+    @patch('cclimits.get_claude_usage')
+    @patch('sys.argv', ['cclimits', '--claude'])
+    def test_lapsed_deadline_fetches_again(self, mock_claude, capsys):
+        import cclimits
+        mock_claude.return_value = {"status": "ok"}
+        cclimits._write_backoff({"claude": {"until": time.time() - 1, "seconds": 300}})
+
+        main()
+
+        mock_claude.assert_called_once()

@@ -19,7 +19,9 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import NamedTuple
 
 # Optional: use requests if available, fallback to urllib
 try:
@@ -71,6 +73,8 @@ COLORS = {
 # Cache configuration
 CACHE_DIR = Path.home() / ".cache" / "cclimits"
 CACHE_FILE = CACHE_DIR / "usage.json"
+# Rate-limit deadlines, shared with bin/cclimits-tmux — see "Rate-limit Backoff".
+BACKOFF_FILE = CACHE_DIR / "backoff"
 DEFAULT_CACHE_TTL = 60  # seconds
 STALE_CACHE_MAX_AGE = 24 * 60 * 60  # 24h — don't serve stale fallback data older than this
 
@@ -261,6 +265,188 @@ def apply_stale_fallback(results: dict, cached_data: dict, cached_age: dict,
     return updated
 
 
+### Rate-limit Backoff
+
+# The vendor usage endpoints throttle far below what a status line wants.
+# Anthropic's is the worst: `/api/oauth/usage` locks a token out after a handful
+# of requests and then answers 429 with a `Retry-After` measured in tens of
+# minutes, so a client that simply retries on its usual interval never leaves
+# the block — it re-enters it one cycle later, forever.  Claude Code backs off
+# for the full `Retry-After` (capped at an hour); a poller that ignores the
+# header is then the only thing keeping the lockout alive.
+#
+# The deadline is therefore treated as state rather than as a log line:
+# `get_claude_usage()` records what the server asked for, `main()` refuses to
+# fetch a provider still inside its window (the stale-cache fallback serves the
+# last good reading in the meantime), and bin/cclimits-tmux skips the refresh
+# outright once every provider in view is gated.
+#
+# The file is line-oriented, not JSON, because the tmux wrapper has to read it
+# with nothing but `read` and an integer compare:
+#
+#     claude 1796182520 900     provider, epoch of next allowed probe, seconds
+#
+# Losing an entry — crash, wiped cache, a concurrent writer — is always safe: it
+# costs one extra request, never a wrong number.
+
+DEFAULT_BACKOFF = 300   # a 429 that carries no Retry-After still means "not now"
+MIN_BACKOFF = 30        # a server-supplied 0 must not become a tight loop
+MAX_BACKOFF = 3600      # Claude Code's own ceiling; re-probing after it re-records
+
+
+def backoff_enabled() -> bool:
+    """False when the user has opted out of rate-limit backoff.
+
+    These endpoints are shared with the vendor CLI itself, and someone polling
+    from several machines may prefer live 429s to guaranteed-stale numbers, so
+    ``CCLIMITS_NO_BACKOFF=1`` restores the fetch-on-every-run behaviour.
+    """
+    return os.environ.get("CCLIMITS_NO_BACKOFF", "").strip().lower() not in (
+        "1", "true", "yes", "on",
+    )
+
+
+def parse_retry_after(value: object) -> int | None:
+    """Seconds from a ``Retry-After`` header, delta-seconds or HTTP-date form.
+
+    Returns None when the header is absent or unparseable, which is what tells
+    the caller to fall back to its own doubling schedule.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.isdigit():
+        return int(text)
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0, int((when - datetime.now(timezone.utc)).total_seconds()))
+
+
+def _read_backoff() -> dict:
+    """provider -> {"until": epoch, "seconds": int}; malformed lines are dropped.
+
+    Expired entries are returned too: the caller decides what is live, and
+    discarding them here would throw away the doubling history the next failure
+    grows from.
+    """
+    gates: dict[str, dict] = {}
+    try:
+        with open(BACKOFF_FILE) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return gates
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            until = float(parts[1])
+        except ValueError:
+            continue
+        try:
+            seconds = int(float(parts[2])) if len(parts) > 2 else 0
+        except ValueError:
+            seconds = 0
+        if until > 0:
+            gates[parts[0]] = {"until": until, "seconds": max(0, seconds)}
+    return gates
+
+
+def _write_backoff(gates: dict) -> bool:
+    """Locked, atomic rewrite, dropping long-expired entries.
+
+    An entry is kept as doubling history for one further window after it lapses;
+    past that the chain it seeded has decayed anyway, so it leaves the file
+    instead of accumulating forever.
+    """
+    now = time.time()
+    live = {k: v for k, v in gates.items() if v["until"] + v["seconds"] > now}
+    try:
+        get_cache_path()
+        with credential_lock(BACKOFF_FILE) as acquired:
+            if not acquired:
+                return False
+            fd, name = tempfile.mkstemp(
+                prefix=BACKOFF_FILE.name + ".", suffix=".tmp", dir=BACKOFF_FILE.parent
+            )
+            try:
+                with os.fdopen(fd, "w") as f:
+                    for key in sorted(live):
+                        f.write(f"{key} {int(live[key]['until'])} {int(live[key]['seconds'])}\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(name, 0o600)
+                os.replace(name, BACKOFF_FILE)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def note_backoff(key: str, seconds: int | None = None) -> int:
+    """Block *key* for *seconds* and return the delay actually applied.
+
+    Without a server-supplied figure — a 429 with no ``Retry-After``, or a proxy
+    that strips it — the window doubles from the previous one, so an endpoint
+    that keeps refusing is probed less each time rather than harder.
+    """
+    if not backoff_enabled():
+        return 0
+    gates = _read_backoff()
+    previous = gates.get(key, {}).get("seconds", 0)
+    if seconds is None:
+        wait = max(DEFAULT_BACKOFF, previous * 2) if previous else DEFAULT_BACKOFF
+    else:
+        wait = seconds
+    wait = min(MAX_BACKOFF, max(MIN_BACKOFF, int(wait)))
+    gates[key] = {"until": time.time() + wait, "seconds": wait}
+    _write_backoff(gates)
+    return wait
+
+
+def clear_backoff(key: str) -> None:
+    """Drop *key*'s deadline after a fetch that worked."""
+    gates = _read_backoff()
+    if gates.pop(key, None) is not None:
+        _write_backoff(gates)
+
+
+def backoff_remaining(key: str) -> int:
+    """Whole seconds until *key* may be queried again; 0 means query it now."""
+    if not backoff_enabled():
+        return 0
+    gate = _read_backoff().get(key)
+    if not gate:
+        return 0
+    return max(0, math.ceil(gate["until"] - time.time()))
+
+
+def rate_limited_result(remaining: int) -> dict:
+    """Stand-in for a provider whose backoff window is still open.
+
+    Deliberately an ordinary transient error: that is what lets the stale-cache
+    fallback serve the last good reading, and what tells bin/cclimits-tmux to
+    keep the previous line instead of accepting this as a fresh value.
+    """
+    return {
+        "error": "Rate limited",
+        "hint": f"Endpoint asked not to be polled for another {format_cache_age(remaining)}",
+        "rate_limited": True,
+        "retry_in": remaining,
+    }
+
+
 ### OpenRouter Functions
 
 def get_openrouter_credentials() -> str | None:
@@ -306,61 +492,81 @@ def get_openrouter_usage() -> dict:
         return {"error": f"API error ({status})", "hint": error_msg}
 
 
-def http_get(url: str, headers: dict) -> tuple[int, dict | str]:
-    """Make HTTP GET request, return (status_code, response_data)"""
+class HttpResponse(NamedTuple):
+    """Status code, decoded body, and response headers.
+
+    Headers exist because a 429 is only actionable through ``Retry-After``, and
+    throwing them away at this layer is what made every earlier poller re-probe
+    a locked endpoint.  Callers that don't care keep using the two-tuple
+    `http_get` / `http_post` wrappers.
+    """
+    status: int
+    data: dict | str
+    headers: dict
+
+
+def _response_headers(resp) -> dict:
+    """Response headers as a lower-cased plain dict.
+
+    Both clients look headers up case-insensitively and neither is convenient to
+    hold onto (`requests` has its own dict type, urllib an email.Message), so the
+    hand-off is normalised here once.  Mocked responses without real headers
+    simply yield ``{}``.
+    """
+    try:
+        return {str(k).lower(): v for k, v in dict(resp.headers).items()}
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def http_request(url: str, headers: dict, body: dict | None = None) -> HttpResponse:
+    """Make an HTTP request and keep the response headers; a body makes it a POST.
+
+    Errors stay values instead of raising: status 0 with the reason in `data`
+    means no answer came back at all.
+    """
     if HAS_REQUESTS and requests is not None:
         try:
-            resp = requests.get(url, headers=headers, timeout=10)
+            if body is None:
+                resp = requests.get(url, headers=headers, timeout=10)
+            else:
+                resp = requests.post(url, headers=headers, json=body, timeout=10)
             try:
-                return resp.status_code, resp.json()
-            except:
-                return resp.status_code, resp.text
+                return HttpResponse(resp.status_code, resp.json(), _response_headers(resp))
+            except Exception:
+                return HttpResponse(resp.status_code, resp.text, _response_headers(resp))
         except Exception as e:
-            return 0, f"Connection error: {e}"
-    else:
-        req = urllib.request.Request(url, headers=headers)
+            return HttpResponse(0, f"Connection error: {e}", {})
+
+    req = urllib.request.Request(
+        url,
+        headers=headers,
+        data=None if body is None else json.dumps(body).encode('utf-8'),
+        method='GET' if body is None else 'POST',
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+        data = resp.read().decode('utf-8')
         try:
-            resp = urllib.request.urlopen(req, timeout=10)
-            data = resp.read().decode('utf-8')
-            try:
-                return resp.status, json.loads(data)
-            except:
-                return resp.status, data
-        except urllib.error.HTTPError as e:
-            return e.code, e.reason
-        except Exception as e:
-            return 0, str(e)
+            return HttpResponse(resp.status, json.loads(data), _response_headers(resp))
+        except ValueError:
+            return HttpResponse(resp.status, data, _response_headers(resp))
+    except urllib.error.HTTPError as e:
+        return HttpResponse(e.code, e.reason, _response_headers(e))
+    except Exception as e:
+        return HttpResponse(0, str(e), {})
+
+
+def http_get(url: str, headers: dict) -> tuple[int, dict | str]:
+    """Make HTTP GET request, return (status_code, response_data)"""
+    response = http_request(url, headers)
+    return response.status, response.data
 
 
 def http_post(url: str, headers: dict, body: dict) -> tuple[int, dict | str]:
     """Make HTTP POST request, return (status_code, response_data)"""
-    if HAS_REQUESTS and requests is not None:
-        try:
-            resp = requests.post(url, headers=headers, json=body, timeout=10)
-            try:
-                return resp.status_code, resp.json()
-            except:
-                return resp.status_code, resp.text
-        except Exception as e:
-            return 0, f"Connection error: {e}"
-    else:
-        req = urllib.request.Request(
-            url,
-            headers=headers,
-            data=json.dumps(body).encode('utf-8'),
-            method='POST'
-        )
-        try:
-            resp = urllib.request.urlopen(req, timeout=10)
-            data = resp.read().decode('utf-8')
-            try:
-                return resp.status, json.loads(data)
-            except:
-                return resp.status, data
-        except urllib.error.HTTPError as e:
-            return e.code, e.reason
-        except Exception as e:
-            return 0, str(e)
+    response = http_request(url, headers, body)
+    return response.status, response.data
 
 
 def format_reset_time(iso_time: str | None) -> str:
@@ -738,13 +944,13 @@ def ensure_claude_token(force: bool = False) -> str | None:
             return new_tokens["access_token"] if new_tokens else current or token
 
 
-def _claude_usage_request(token: str) -> tuple[int, dict | str]:
+def _claude_usage_request(token: str) -> HttpResponse:
     headers = {
         "Authorization": f"Bearer {token}",
         "anthropic-beta": "oauth-2025-04-20",
         "Content-Type": "application/json",
     }
-    return http_get("https://api.anthropic.com/api/oauth/usage", headers)
+    return http_request("https://api.anthropic.com/api/oauth/usage", headers)
 
 
 def get_claude_usage() -> dict:
@@ -753,16 +959,19 @@ def get_claude_usage() -> dict:
     if not token:
         return {"error": "No credentials found", "hint": "Run 'claude' and authenticate first"}
 
-    status, data = _claude_usage_request(token)
+    response = _claude_usage_request(token)
+    status, data = response.status, response.data
 
     if status == 401:
         # Rejected despite looking unexpired — revoked, clock skew, or a copy
         # that went stale between read and use.  Force one refresh and retry.
         retry_token = ensure_claude_token(force=True)
         if retry_token and retry_token != token:
-            status, data = _claude_usage_request(retry_token)
+            response = _claude_usage_request(retry_token)
+            status, data = response.status, response.data
 
     if status == 200 and isinstance(data, dict):
+        clear_backoff("claude")
         result: dict = {"status": "ok"}
 
         if "five_hour" in data and data["five_hour"]:
@@ -787,6 +996,17 @@ def get_claude_usage() -> dict:
         return result
     elif status == 401:
         return {"error": "Token expired", "hint": "Run 'claude' to re-authenticate"}
+    elif status == 429:
+        # This endpoint locks a token out for tens of minutes and says exactly
+        # how long, so its clock wins.  Recording the deadline is what lets
+        # `main()` stop asking instead of re-entering the block next poll.
+        wait = note_backoff("claude", parse_retry_after(response.headers.get("retry-after")))
+        return {
+            "error": "HTTP 429",
+            "details": str(data)[:200],
+            "rate_limited": True,
+            "retry_in": wait,
+        }
     else:
         return {"error": f"HTTP {status}", "details": str(data)[:200]}
 
@@ -3189,11 +3409,20 @@ Example Output:
             pkey = p["key"]
             if p["gated"]:
                 cred_fn = globals()[p["creds"]]
-                if getattr(args, pkey) or (check_all and cred_fn()):
-                    work.append((pkey, globals()[p["fetch"]]))
+                requested = getattr(args, pkey) or (check_all and cred_fn())
             else:
-                if check_all or getattr(args, pkey):
-                    work.append((pkey, globals()[p["fetch"]]))
+                requested = check_all or getattr(args, pkey)
+            if not requested:
+                continue
+            # A provider whose rate-limit window is still open would answer with
+            # the same 429 and a longer block, so the request isn't spent at all:
+            # emit the backoff result and let the stale-cache fallback serve the
+            # last good reading.  One small file read per provider, no network.
+            wait = backoff_remaining(pkey)
+            if wait:
+                results[pkey] = rate_limited_result(wait)
+                continue
+            work.append((pkey, globals()[p["fetch"]]))
 
         if work:
             with ThreadPoolExecutor(max_workers=len(work)) as executor:
