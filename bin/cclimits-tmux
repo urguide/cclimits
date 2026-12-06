@@ -78,7 +78,7 @@ LEASE="$CACHE.lease"
 # changes. tmux therefore always has a last-known-good string while the first
 # lookup for a new argument set runs in the background.
 DISPLAY_CACHE="${TMPDIR:-/tmp}/cclimits-tmux.$(id -u).display.cache"
-DISPLAY_TMP="$DISPLAY_CACHE.$BASHPID.tmp"
+DISPLAY_TMP="$DISPLAY_CACHE.$$.tmp"
 # cclimits records a per-provider rate-limit deadline whenever an endpoint
 # answers 429; Anthropic's `Retry-After` runs to tens of minutes, so polling on
 # the normal TTL re-enters that block instead of leaving it.  When every provider
@@ -93,14 +93,16 @@ PROVIDER_KEYS="claude codex gemini zai openrouter kimi antigravity synthetic gro
 GROK_CMD=${GROK_BIN:-grok}
 # cod-twitter, the --icons label for Grok.  Kept as an escape rather than a
 # literal so this file stays legible in an editor without a patched font.
-GROK_ICON=$'\ueb72'
+GROK_ICON=$(printf '\356\255\262')
 
 # Resolve cclimits: explicit override, then the repo checkout this script
 # lives in, then PATH.
 if [ -n "${CCLIMITS_BIN:-}" ]; then
   CMD=("$CCLIMITS_BIN")
 else
-  self_dir=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+  self_path=$(readlink -f -- "$0" 2>/dev/null) ||
+    self_path=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")
+  self_dir=$(dirname -- "$self_path")
   if [ -f "$self_dir/../lib/cclimits.py" ]; then
     CMD=(python3 "$self_dir/../lib/cclimits.py")
   else
@@ -250,6 +252,15 @@ all_providers_gated() {
   (( matched ))
 }
 
+lease_due() {
+  local now=$1 mtime
+  [ -f "$LEASE" ] || return 0
+  # GNU and BSD stat use different formats for a file's modification time.
+  mtime=$(stat -c %Y -- "$LEASE" 2>/dev/null) ||
+    mtime=$(stat -f %m -- "$LEASE" 2>/dev/null) || return 0
+  (( now - mtime >= TTL ))
+}
+
 # Serve a value immediately. The stable display cache prevents a blank status
 # line when arguments change or an argument-keyed cache has not been built yet.
 if [ -s "$CACHE" ]; then
@@ -263,10 +274,12 @@ fi
 # gated, so the first tick after a deadline lifts refreshes at once instead of
 # waiting out another TTL.
 now=$(date +%s)
-if ! all_providers_gated "$now" \
-   && { [ ! -f "$LEASE" ] || [ $(( now - $(stat -c %Y -- "$LEASE") )) -ge "$TTL" ]; }; then
+if ! all_providers_gated "$now" && lease_due "$now"; then
   (
-    flock -n 9 || exit 0
+    # The shell retains the locked file descriptor after Python exits.
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' || exit 0
+    # Another worker may have refreshed between the first check and the lock.
+    lease_due "$(date +%s)" || exit 0
     # Claim the lease before querying so panes starting up in parallel back
     # off immediately instead of all firing at the rate-limited endpoint.
     : >"$LEASE"

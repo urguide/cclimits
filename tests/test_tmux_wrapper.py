@@ -3,6 +3,7 @@
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import pytest
 
@@ -82,6 +83,30 @@ esac
     # but immediately serves view A's stable display cache.
     assert _run_wrapper(tmp_path, cclimits, args="--view-b").strip() == "Claude:10%(2h)"
     _wait_for_output(tmp_path, cclimits, args="--view-b", expected="Grok:20%(3d)")
+
+
+def test_concurrent_lookups_share_a_lease_until_it_expires(tmp_path):
+    calls = tmp_path / "calls"
+    cclimits = _counting_cclimits(tmp_path, "Claude:40%%(2h)", calls)
+
+    def read_status():
+        return _run_wrapper(tmp_path, cclimits, args="--claude")
+
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        for result in workers.map(lambda _: read_status(), range(6)):
+            assert result.strip() in ("", "Claude:40%(2h)")
+    _wait_for_output(tmp_path, cclimits, args="--claude", expected="Claude:40%(2h)")
+    assert read_status().strip() == "Claude:40%(2h)"
+    assert calls.read_text() == "x"
+
+    lease, = tmp_path.glob("*.lease")
+    expired = time.time() - 7200
+    os.utime(lease, (expired, expired))
+    deadline = time.monotonic() + 5
+    while calls.read_text() == "x" and time.monotonic() < deadline:
+        read_status()
+        time.sleep(0.05)
+    assert calls.read_text() == "xx"
 
 
 def test_expired_grok_is_refreshed_by_official_models_command(tmp_path):

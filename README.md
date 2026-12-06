@@ -377,11 +377,13 @@ every two seconds and refreshes API data in the background only when stale.
 Keeping the job alive avoids tmux 3.7b briefly rendering an empty result while
 repeatedly restarting a short-lived status command.
 
-Add to `~/.tmux.conf`:
+Add these lines to `~/.tmux.conf` on Linux or macOS when both scripts are
+installed in `~/.local/bin`:
 
 ```tmux
+set-environment -g CCLIMITS_BIN "$HOME/.local/bin/cclimits"
 set -g status-right-length 150
-set -g status-right '#[fg=cyan]#(~/.local/bin/cclimits-tmux --watch)'
+set -g status-right '#[fg=cyan]#("$HOME/.local/bin/cclimits-tmux" --watch)'
 ```
 
 Reload with `tmux source-file ~/.tmux.conf`. Result in the top/bottom right:
@@ -558,7 +560,7 @@ query-on-every-run behaviour.
   `status-interval` low is cheap — a cache hit is just a file read.
 - The cache lives in `${TMPDIR:-/tmp}/cclimits-tmux.<uid>.<args-hash>.cache` and
   is keyed on the argument list, so different views never serve each other's
-  output. Concurrent panes are de-duplicated with `flock`.
+  output. A file lock from Python's standard library prevents concurrent lookups.
 - On a cold cache `--watch` emits `CCLIMITS_TMUX_PLACEHOLDER` until the first
   lookup lands. Emitting nothing would make tmux render its own
   `<'...' not ready>` marker instead.
@@ -710,7 +712,7 @@ export GEMINI_OAUTH_CLIENT_SECRET="..."
 
 - Python 3.9+
 - `requests` library (optional, falls back to urllib)
-- `bash`, `flock` (only for `cclimits-tmux`)
+- Bash (only for `cclimits-tmux`)
 
 ## Development
 
