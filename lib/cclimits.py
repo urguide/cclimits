@@ -1998,7 +1998,11 @@ def _read_antigravity_keyring() -> dict | None:
                 capture_output=True, text=True, timeout=5,
             )
             if res.returncode == 0 and res.stdout.strip():
-                return _parse_antigravity_token_payload(res.stdout.strip())
+                # macOS go-keyring wraps newer entries; older ones are plain JSON.
+                raw = res.stdout.strip()
+                if raw.startswith("go-keyring-base64:"):
+                    raw = base64.b64decode(raw.removeprefix("go-keyring-base64:"), validate=True).decode()
+                return _parse_antigravity_token_payload(raw)
         elif sys.platform.startswith("linux"):
             res = subprocess.run(
                 [

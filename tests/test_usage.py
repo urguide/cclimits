@@ -720,7 +720,8 @@ class TestGetAntigravityUsage:
         assert creds["access_token"] == "ya29.test-access"
         assert creds["refresh_token"] == "1//test-refresh"
 
-    def test_credentials_from_keyring(self, monkeypatch):
+    @pytest.mark.parametrize("platform,encoded", [("linux", False), ("darwin", False), ("darwin", True)])
+    def test_credentials_from_keyring(self, monkeypatch, platform, encoded):
         """get_antigravity_credentials reads from the OS keyring when no file exists."""
         payload = json.dumps({
             "token": {
@@ -730,7 +731,9 @@ class TestGetAntigravityUsage:
             },
             "auth_method": "consumer",
         })
-        monkeypatch.setattr("cclimits.sys.platform", "linux")
+        if encoded:
+            payload = "go-keyring-base64:" + base64.b64encode(payload.encode()).decode() + "\n"
+        monkeypatch.setattr("cclimits.sys.platform", platform)
         monkeypatch.setattr(
             "cclimits.subprocess.run",
             MagicMock(return_value=subprocess.CompletedProcess([], 0, payload, "")),
@@ -742,6 +745,14 @@ class TestGetAntigravityUsage:
         assert creds["source"] == "keyring"
         assert creds["access_token"] == "ya29.keyring-access"
         assert creds["refresh_token"] == "1//keyring-refresh"
+
+    def test_invalid_keyring_encoding_falls_back_to_env(self, monkeypatch):
+        monkeypatch.setattr("cclimits.sys.platform", "darwin")
+        monkeypatch.setenv("ANTIGRAVITY_ACCESS_TOKEN", "env-access")
+        cclimits.subprocess.run.return_value = subprocess.CompletedProcess(
+            [], 0, "go-keyring-base64:not-valid!", ""
+        )
+        assert get_antigravity_credentials() == {"source": "env", "access_token": "env-access"}
 
 
 class TestGetZaiUsage:
